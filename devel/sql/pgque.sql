@@ -4284,11 +4284,12 @@ begin
 
     -- Retry events: every 30 seconds (move nack'd events from the retry
     -- queue back into the main event stream for the next tick). Loop up to
-    -- 100 passes (1,000 events) per slot instead of capping at 10.
+    -- 100 passes (1,000 events) within an 18s wall-clock budget so completed
+    -- passes commit well before the 25s statement_timeout.
     select cron.schedule_in_database(
         'pgque_retry_events',
         '30 seconds',
-        $sql$set statement_timeout = '25s'; do 'declare i int := 0; begin while i < 100 and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end'$sql$,
+        $sql$set statement_timeout = '25s'; do 'declare i int := 0; d timestamptz := clock_timestamp() + make_interval(secs => 18); begin while i < 100 and clock_timestamp() < d and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end'$sql$,
         v_dbname
     ) into v_retry_id;
 
@@ -4347,21 +4348,27 @@ begin
     into v_has_pgcron;
 
     if v_has_pgcron and (v_scheduler is null or v_scheduler = 'pg_cron') then
-        -- Unschedule ticker if it exists; ignore stale IDs deleted out of band.
+        -- Unschedule ticker if it exists; ignore only genuinely absent stale IDs.
         if v_ticker_id is not null then
             begin
                 perform cron.unschedule(v_ticker_id);
             exception when others then
-                raise notice 'pgque.stop: ticker job % not found (stale config cleared)', v_ticker_id;
+                if exists (select 1 from cron.job where jobid = v_ticker_id) then
+                    raise;
+                end if;
+                raise notice 'pgque.stop: ticker job % not found (stale config cleared: %)', v_ticker_id, sqlerrm;
             end;
         end if;
 
-        -- Unschedule maint if it exists; ignore stale IDs deleted out of band.
+        -- Unschedule maint if it exists; ignore only genuinely absent stale IDs.
         if v_maint_id is not null then
             begin
                 perform cron.unschedule(v_maint_id);
             exception when others then
-                raise notice 'pgque.stop: maint job % not found (stale config cleared)', v_maint_id;
+                if exists (select 1 from cron.job where jobid = v_maint_id) then
+                    raise;
+                end if;
+                raise notice 'pgque.stop: maint job % not found (stale config cleared: %)', v_maint_id, sqlerrm;
             end;
         end if;
 
@@ -4475,7 +4482,7 @@ begin
         select timetable.add_job(
             job_name => 'pgque_retry_events',
             job_schedule => '@every 30 seconds'::timetable.cron,
-            job_command => 'do ''declare i int := 0; begin while i < 100 and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end''',
+            job_command => 'do ''declare i int := 0; d timestamptz := clock_timestamp() + make_interval(secs => 18); begin while i < 100 and clock_timestamp() < d and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end''',
             job_kind => 'SQL'::timetable.command_kind,
             job_max_instances => 1,
             job_ignore_errors => false
