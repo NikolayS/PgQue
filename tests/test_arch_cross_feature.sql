@@ -181,8 +181,91 @@ begin
     assert v_fail_cnt = 2,
         format('dead-lettered consumer must receive both replayed events, got %s', v_fail_cnt);
 
-    perform pgque.drop_queue('arch_dlq_scope_q', true);
     raise notice 'PASS: dlq_replay and dlq_replay_all scope replayed events to the dead-lettered consumer';
+end $$;
+
+/* 2b. Unsubscribed dead-lettered consumer (retained in pgque.consumer via a second
+       queue subscription) falls back to broadcast (ev_owner IS NULL) on both
+       dlq_replay and dlq_replay_all so active subscribers can process the events. */
+do $$
+begin
+    perform pgque.create_queue('arch_dlq_anchor_q');
+    perform pgque.subscribe('arch_dlq_anchor_q', 'c_fail');
+    perform pgque.send('arch_dlq_scope_q', 'ev', '{"n":3}'::jsonb);
+    perform pgque.send('arch_dlq_scope_q', 'ev', '{"n":4}'::jsonb);
+end $$;
+
+do $$
+begin
+    perform pgque.force_next_tick('arch_dlq_scope_q');
+    perform pgque.ticker();
+end $$;
+
+do $$
+declare
+    v_msg pgque.message;
+    v_batch bigint;
+begin
+    for v_msg in select * from pgque.receive('arch_dlq_scope_q', 'c_sibling', 100) loop
+        v_batch := v_msg.batch_id;
+    end loop;
+    perform pgque.ack(v_batch);
+
+    v_batch := null;
+    for v_msg in select * from pgque.receive('arch_dlq_scope_q', 'c_fail', 100) loop
+        v_batch := v_msg.batch_id;
+        perform pgque.nack(v_msg.batch_id, v_msg, interval '0 seconds', 'boom-unsub');
+    end loop;
+    perform pgque.ack(v_batch);
+
+    /* Unsubscribe c_fail from arch_dlq_scope_q while arch_dlq_anchor_q keeps its
+       consumer row (and DLQ rows) alive. */
+    perform pgque.unsubscribe('arch_dlq_scope_q', 'c_fail');
+end $$;
+
+do $$
+declare
+    v_dl1 bigint;
+    v_res record;
+begin
+    select dl.dl_id into strict v_dl1
+    from pgque.dead_letter as dl
+    join pgque.queue as q on q.queue_id = dl.dl_queue_id
+    where q.queue_name = 'arch_dlq_scope_q'
+    order by dl.dl_id
+    limit 1;
+
+    perform pgque.dlq_replay(v_dl1);
+    select * into v_res from pgque.dlq_replay_all('arch_dlq_scope_q');
+    assert v_res.replayed = 1 and v_res.failed = 0,
+        format('dlq_replay_all unsubscribed fallback must replay 1 row, got %s', v_res);
+end $$;
+
+do $$
+begin
+    perform pgque.force_next_tick('arch_dlq_scope_q');
+    perform pgque.ticker();
+end $$;
+
+do $$
+declare
+    v_sib_cnt int := 0;
+    v_msg pgque.message;
+    v_batch bigint;
+begin
+    for v_msg in select * from pgque.receive('arch_dlq_scope_q', 'c_sibling', 100) loop
+        v_sib_cnt := v_sib_cnt + 1;
+        v_batch := v_msg.batch_id;
+    end loop;
+    if v_batch is not null then
+        perform pgque.ack(v_batch);
+    end if;
+    assert v_sib_cnt = 2,
+        format('unsubscribed DLQ fallback must broadcast both replayed events to active sibling, got %s', v_sib_cnt);
+
+    perform pgque.drop_queue('arch_dlq_scope_q', true);
+    perform pgque.drop_queue('arch_dlq_anchor_q', true);
+    raise notice 'PASS: dlq_replay and dlq_replay_all fall back to broadcast when dead-lettered consumer unsubscribed';
 end $$;
 
 /* 3. Full cross-feature E2E: send_idem(partition_key) -> rotation -> receive_page_partitioned
@@ -251,12 +334,7 @@ begin
     assert v_ack.status = 'acked' and v_ack.batch_finished;
 end $$;
 
-do $$
-begin
-    while pgque.maint_retry_events() > 0 loop
-        null;
-    end loop;
-end $$;
+call pgque.retry_events_loop();
 
 do $$
 begin

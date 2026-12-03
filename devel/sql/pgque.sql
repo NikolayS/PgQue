@@ -4214,6 +4214,38 @@ begin
 end;
 $$;
 
+/*
+ * pgque.retry_events_loop() -- drain due retry events across up to 100 passes
+ * (1,000 events) within an 18-second wall-clock budget, committing after every
+ * pass so completed passes are never rolled back on a later failure, re-queued
+ * events become visible to ticker() immediately, and xmin is never pinned.
+ * SECURITY INVOKER (cannot pin search_path on a COMMIT-bearing procedure);
+ * references are fully schema-qualified and execute is granted only to
+ * pgque_admin (roles.sql).
+ */
+create or replace procedure pgque.retry_events_loop()
+language plpgsql
+as $$
+declare
+    v_deadline timestamptz := clock_timestamp() + make_interval(secs => 18);
+    v_moved integer;
+    i integer;
+begin
+    for i in 1 .. 100 loop
+        if clock_timestamp() >= v_deadline then
+            exit;
+        end if;
+
+        select pgque.maint_retry_events() into v_moved;
+        commit;
+
+        if coalesce(v_moved, 0) = 0 then
+            exit;
+        end if;
+    end loop;
+end;
+$$;
+
 -- pgque.set_tick_period_ms(ms)
 --
 -- Configure how often pgque.ticker_loop() invokes pgque.ticker(). Default is
@@ -4283,13 +4315,13 @@ begin
     ) into v_ticker_id;
 
     -- Retry events: every 30 seconds (move nack'd events from the retry
-    -- queue back into the main event stream for the next tick). Loop up to
-    -- 100 passes (1,000 events) within an 18s wall-clock budget so completed
-    -- passes commit well before the 25s statement_timeout.
+    -- queue back into the main event stream for the next tick). Bare CALL
+    -- mirrors ticker_loop(): retry_events_loop() commits each 10-event pass
+    -- inside an 18s wall-clock budget.
     select cron.schedule_in_database(
         'pgque_retry_events',
         '30 seconds',
-        $sql$set statement_timeout = '25s'; do 'declare i int := 0; d timestamptz := clock_timestamp() + make_interval(secs => 18); begin while i < 100 and clock_timestamp() < d and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end'$sql$,
+        $sql$CALL pgque.retry_events_loop()$sql$,
         v_dbname
     ) into v_retry_id;
 
@@ -4482,7 +4514,7 @@ begin
         select timetable.add_job(
             job_name => 'pgque_retry_events',
             job_schedule => '@every 30 seconds'::timetable.cron,
-            job_command => 'do ''declare i int := 0; d timestamptz := clock_timestamp() + make_interval(secs => 18); begin while i < 100 and clock_timestamp() < d and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end''',
+            job_command => 'CALL pgque.retry_events_loop()',
             job_kind => 'SQL'::timetable.command_kind,
             job_max_instances => 1,
             job_ignore_errors => false
@@ -4891,6 +4923,8 @@ revoke execute on function pgque.get_batch_cursor(bigint, text, int4, text)  fro
 -- cover procedures, so admin-only grants are spelled out explicitly.
 revoke execute on procedure pgque.ticker_loop() from public;
 grant execute on procedure pgque.ticker_loop() to pgque_admin;
+revoke execute on procedure pgque.retry_events_loop() from public;
+grant execute on procedure pgque.retry_events_loop() to pgque_admin;
 
 -- pgque-additions/dlq.sql
 -- pgque dead letter queue (DLQ) -- table + helper functions
