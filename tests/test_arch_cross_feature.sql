@@ -88,6 +88,54 @@ begin
     raise notice 'PASS: maint_retry_events skips disabled queues without starving healthy queues';
 end $$;
 
+/* 1b. Multi-pass retry_events_loop() drains > 10 due retry events in one call. */
+do $$
+begin
+    perform pgque.create_queue('arch_retry_loop_q');
+    perform pgque.subscribe('arch_retry_loop_q', 'c_loop');
+end $$;
+
+do $$
+begin
+    perform pgque.send('arch_retry_loop_q', 'ev', ('{"i":' || g || '}')::jsonb)
+    from generate_series(1, 15) as g;
+end $$;
+
+do $$
+begin
+    perform pgque.force_next_tick('arch_retry_loop_q');
+    perform pgque.ticker();
+end $$;
+
+do $$
+declare
+    v_msg pgque.message;
+    v_batch bigint;
+begin
+    for v_msg in select * from pgque.receive('arch_retry_loop_q', 'c_loop', 100) loop
+        v_batch := v_msg.batch_id;
+        perform pgque.nack(v_msg.batch_id, v_msg, interval '0 seconds', 'loop-retry');
+    end loop;
+    perform pgque.ack(v_batch);
+end $$;
+
+call pgque.retry_events_loop();
+
+do $$
+declare
+    v_left bigint;
+begin
+    select count(*) into v_left
+    from pgque.retry_queue as rq
+    join pgque.queue as q on q.queue_id = rq.ev_queue
+    where q.queue_name = 'arch_retry_loop_q';
+    assert v_left = 0,
+        format('single retry_events_loop() call must drain all 15 due retries across multiple passes, left=%s', v_left);
+
+    perform pgque.drop_queue('arch_retry_loop_q', true);
+    raise notice 'PASS: retry_events_loop() drained 15 due retry events across multiple committed passes';
+end $$;
+
 /* 2. Consumer-scoped dlq_replay and dlq_replay_all avoid sibling fan-out duplicates. */
 do $$
 begin

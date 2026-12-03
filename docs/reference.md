@@ -487,6 +487,11 @@ Sub-second tick driver. Runs inside one pg_cron slot (1-second cadence) and re-i
 Not normally called by hand; `pgque.start()` schedules it on pg_cron. Use `select pgque.set_tick_period_ms(ms)` to change cadence, or call `pgque.ticker()` directly to force a single tick out-of-band.
 Grant: `pgque_admin`. Source: [`devel/sql/pgque-additions/lifecycle.sql`](https://github.com/NikolayS/pgque/blob/main/devel/sql/pgque-additions/lifecycle.sql).
 
+#### `pgque.retry_events_loop() → procedure`
+
+Multi-pass retry-queue drain driver scheduled by `pgque.start()` and `pgque.start_timetable()` (every 30 seconds). Runs up to 100 calls to `pgque.maint_retry_events()` (up to 1,000 due retry events per scheduled slot) within an 18-second wall-clock budget, setting a transaction-local `lock_timeout = '5s'` and issuing `COMMIT` after each pass so completed passes are never rolled back on a later error, re-queued events become visible to `pgque.ticker()` immediately, and `xmin` is not pinned. Defined as a `SECURITY INVOKER` `PROCEDURE` with fully schema-qualified calls (`pg_catalog.*` / `pgque.*`).
+Grant: `pgque_admin`. Source: [`devel/sql/pgque-additions/lifecycle.sql`](https://github.com/NikolayS/pgque/blob/main/devel/sql/pgque-additions/lifecycle.sql).
+
 #### `pgque.set_tick_period_ms(ms integer) → integer`
 
 Sets `pgque.config.tick_period_ms`. Default is 100 ms (10 ticks/sec). Allowed values are exact divisors of 1000 in the 1..1000 ms range. Returns the value that was set; raises if out of range, non-divisor, or NULL. Effective on the next pg_cron slot (≤1 s) without rescheduling.

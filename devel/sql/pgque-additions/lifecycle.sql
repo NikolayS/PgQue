@@ -85,15 +85,18 @@ create or replace procedure pgque.retry_events_loop()
 language plpgsql
 as $$
 declare
-    v_deadline timestamptz := clock_timestamp() + make_interval(secs => 18);
+    v_deadline timestamptz := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => 18);
     v_moved integer;
     i integer;
 begin
     for i in 1 .. 100 loop
-        if clock_timestamp() >= v_deadline then
+        if pg_catalog.clock_timestamp() >= v_deadline then
             exit;
         end if;
 
+        /* Bound lock waits inside each 10-event pass so a blocked pass fails
+           fast instead of stalling scheduled runs indefinitely. */
+        perform pg_catalog.set_config('lock_timeout', '5s', true);
         select pgque.maint_retry_events() into v_moved;
         commit;
 
@@ -378,6 +381,14 @@ begin
             job_ignore_errors => false
         )
     $sql$ into v_retry_id;
+
+    /* retry_events_loop() issues COMMIT between passes, which requires
+       autonomous execution outside pg_timetable's chain transaction block. */
+    execute $sql$
+        update timetable.task
+        set autonomous = true
+        where chain_id = $1
+    $sql$ using v_retry_id;
 
     execute $sql$
         select timetable.add_job(
