@@ -154,3 +154,37 @@ begin
 
   raise notice 'PASS: stop() is graceful no-op without pg_cron';
 end $$;
+
+-- Test 7: stop() and start() recover cleanly when stored cron.job IDs were manually deleted
+do $$
+declare
+  v_ticker_id bigint;
+  v_maint_id bigint;
+  v_job_count int;
+begin
+  if not exists (select 1 from pg_extension where extname = 'pg_cron') then
+    raise notice 'SKIP: pg_cron not installed';
+    return;
+  end if;
+
+  perform pgque.start();
+  select ticker_job_id, maint_job_id into v_ticker_id, v_maint_id from pgque.config;
+
+  /* Simulate out-of-band deletion of stored job IDs. */
+  perform cron.unschedule(v_ticker_id);
+  perform cron.unschedule(v_maint_id);
+
+  /* stop() and start() must recover without failing on stale IDs. */
+  perform pgque.stop();
+  assert (select ticker_job_id from pgque.config) is null, 'ticker_job_id must be cleared after stale stop()';
+  assert (select maint_job_id from pgque.config) is null, 'maint_job_id must be cleared after stale stop()';
+
+  perform pgque.start();
+  select count(*) into v_job_count
+  from cron.job
+  where jobname in ('pgque_ticker', 'pgque_retry_events', 'pgque_maint', 'pgque_rotate_step2');
+  assert v_job_count = 4, 'start() after stale job deletion must reschedule all 4 jobs';
+
+  perform pgque.stop();
+  raise notice 'PASS: stop() and start() recover cleanly from stale deleted cron.job IDs';
+end $$;

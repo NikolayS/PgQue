@@ -115,16 +115,23 @@ module Pgque
 
     def ack_page(page_token, worker, failures: [])
       normalized = failures.map do |failure|
-        failure.transform_keys { |key| key.to_s.sub("msgId", "msg_id")
-          .sub("retryAfterSeconds", "retry_after_seconds") }
+        mapped = failure.transform_keys do |key|
+          key.to_s.sub("msgId", "msg_id")
+            .sub("retryAfterSeconds", "retry_after_seconds")
+        end
+        if mapped["msg_id"].is_a?(Integer)
+          mapped = mapped.merge("msg_id" => mapped["msg_id"].to_s)
+        end
+        mapped
       end
       result = @conn.exec_params(
         "select status, batch_finished from " \
         "pgque.ack_page($1::uuid,$2,$3::jsonb)",
         [page_token, worker, JSON.dump(normalized)],
       )
+      finished = result.getvalue(0, 1)
       {status: result.getvalue(0, 0),
-       batch_finished: result.getvalue(0, 1) == "t"}
+       batch_finished: finished == true || finished == "t"}
     rescue PG::Error => e
       raise_wrapped_sql_error(e)
     end
@@ -133,7 +140,8 @@ module Pgque
       result = @conn.exec_params(
         "select pgque.renew_page($1::uuid,$2)", [page_token, worker]
       )
-      Time.parse(scalar(result))
+      val = scalar(result)
+      val.is_a?(Time) ? val : Time.parse(val)
     rescue PG::Error => e
       raise_wrapped_sql_error(e)
     end
@@ -297,9 +305,15 @@ module Pgque
         batch_id: integer_or_nil(first["page_batch_id"]),
         page_token: first["page_token"],
         page_number: integer_or_nil(first["page_number"]),
-        is_last: first["is_last"].nil? ? nil : first["is_last"] == "t",
+        is_last: first["is_last"].nil? ? nil : (first["is_last"] == true || first["is_last"] == "t"),
         messages: messages,
-        lease_until: first["lease_until"].nil? ? nil : Time.parse(first["lease_until"]),
+        lease_until: if first["lease_until"].nil?
+                       nil
+                     elsif first["lease_until"].is_a?(Time)
+                       first["lease_until"]
+                     else
+                       Time.parse(first["lease_until"])
+                     end,
         fence_epoch: integer_or_nil(first["fence_epoch"]),
       )
     rescue PG::Error => e

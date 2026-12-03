@@ -116,7 +116,11 @@ func (c *Client) ProcessPage(ctx context.Context, queue, consumer, worker string
 }
 
 func durationInterval(d time.Duration) pgtype.Interval {
-	return pgtype.Interval{Microseconds: d.Microseconds(), Valid: true}
+	us := d.Microseconds()
+	if d > 0 && us == 0 {
+		us = 1
+	}
+	return pgtype.Interval{Microseconds: us, Valid: true}
 }
 
 func (c *Client) queryPage(ctx context.Context, op, function string, args ...any) (Page, error) {
@@ -142,7 +146,7 @@ func (c *Client) queryPage(ctx context.Context, op, function string, args ...any
 		if err := rows.Scan(&status, &pageBatchID, &pageToken, &pageNumber, &isLast, &leaseUntil, &fenceEpoch, &msgID, &batchID, &typ, &payload, &retry, &created, &e1, &e2, &e3, &e4, &ord); err != nil {
 			return Page{}, fmt.Errorf("pgque: scan page: %w", err)
 		}
-		if found && (status != page.Status || !equalPtr(pageBatchID, page.BatchID) || !equalPtr(pageToken, page.PageToken) || !equalPtr(pageNumber, page.PageNumber) || !equalPtr(isLast, page.IsLast) || !equalPtr(leaseUntil, page.LeaseUntil) || !equalPtr(fenceEpoch, page.FenceEpoch)) {
+		if found && (status != page.Status || !equalPtr(pageBatchID, page.BatchID) || !equalPtr(pageToken, page.PageToken) || !equalPtr(pageNumber, page.PageNumber) || !equalPtr(isLast, page.IsLast) || !equalTimePtr(leaseUntil, page.LeaseUntil) || !equalPtr(fenceEpoch, page.FenceEpoch)) {
 			return Page{}, fmt.Errorf("pgque: inconsistent page metadata rows")
 		}
 		page.Status, page.BatchID, page.PageToken, page.PageNumber = status, pageBatchID, pageToken, pageNumber
@@ -173,4 +177,8 @@ func (c *Client) queryPage(ctx context.Context, op, function string, args ...any
 
 func equalPtr[T comparable](a, b *T) bool {
 	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
+}
+
+func equalTimePtr(a, b *time.Time) bool {
+	return (a == nil && b == nil) || (a != nil && b != nil && a.Equal(*b))
 }

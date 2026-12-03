@@ -141,13 +141,12 @@ begin
     ) into v_ticker_id;
 
     -- Retry events: every 30 seconds (move nack'd events from the retry
-    -- queue back into the main event stream for the next tick).
-    -- pgque.maint() / maint_operations() does NOT include retry handling,
-    -- so this has to be scheduled separately — matches pgqd cadence.
+    -- queue back into the main event stream for the next tick). Loop up to
+    -- 100 passes (1,000 events) per slot instead of capping at 10.
     select cron.schedule_in_database(
         'pgque_retry_events',
         '30 seconds',
-        $sql$set statement_timeout = '25s'; select pgque.maint_retry_events()$sql$,
+        $sql$set statement_timeout = '25s'; do 'declare i int := 0; begin while i < 100 and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end'$sql$,
         v_dbname
     ) into v_retry_id;
 
@@ -206,14 +205,22 @@ begin
     into v_has_pgcron;
 
     if v_has_pgcron and (v_scheduler is null or v_scheduler = 'pg_cron') then
-        -- Unschedule ticker if it exists
+        -- Unschedule ticker if it exists; ignore stale IDs deleted out of band.
         if v_ticker_id is not null then
-            perform cron.unschedule(v_ticker_id);
+            begin
+                perform cron.unschedule(v_ticker_id);
+            exception when others then
+                raise notice 'pgque.stop: ticker job % not found (stale config cleared)', v_ticker_id;
+            end;
         end if;
 
-        -- Unschedule maint if it exists
+        -- Unschedule maint if it exists; ignore stale IDs deleted out of band.
         if v_maint_id is not null then
-            perform cron.unschedule(v_maint_id);
+            begin
+                perform cron.unschedule(v_maint_id);
+            exception when others then
+                raise notice 'pgque.stop: maint job % not found (stale config cleared)', v_maint_id;
+            end;
         end if;
 
         -- Unschedule retry_events by name (job ID not stored in config).
@@ -326,7 +333,7 @@ begin
         select timetable.add_job(
             job_name => 'pgque_retry_events',
             job_schedule => '@every 30 seconds'::timetable.cron,
-            job_command => 'select pgque.maint_retry_events()',
+            job_command => 'do ''declare i int := 0; begin while i < 100 and pgque.maint_retry_events() > 0 loop i := i + 1; end loop; end''',
             job_kind => 'SQL'::timetable.command_kind,
             job_max_instances => 1,
             job_ignore_errors => false

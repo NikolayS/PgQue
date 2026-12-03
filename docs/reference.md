@@ -674,12 +674,12 @@ Grant: `pgque_reader`. Source: [`devel/sql/pgque-additions/dlq.sql`](https://git
 
 #### `pgque.dlq_replay(dead_letter_id bigint) → bigint`
 
-Re-inserts one dead-letter entry into its original queue and deletes it from `pgque.dead_letter`. Returns the new event id.
-Grant: `pgque_writer` (replay is a produce action — it calls `insert_event` to put the event back on the queue). Source: [`devel/sql/pgque-additions/dlq.sql`](https://github.com/NikolayS/pgque/blob/main/devel/sql/pgque-additions/dlq.sql).
+Re-inserts one dead-letter entry into its original queue and deletes it from `pgque.dead_letter`. When the dead-lettered `(queue, consumer)` still has an active subscription, the replayed event is scoped to that subscription (`ev_owner = sub_id`) so sibling fan-out consumers do not receive duplicate deliveries; if the original consumer has unsubscribed, replay falls back to a queue-wide broadcast (`ev_owner = null`). Returns the new event id.
+Grant: `pgque_writer` (replay is a produce action). Source: [`devel/sql/pgque-additions/dlq.sql`](https://github.com/NikolayS/pgque/blob/main/devel/sql/pgque-additions/dlq.sql).
 
 #### `pgque.dlq_replay_all(queue text) → (replayed bigint, failed bigint, first_error text)`
 
-Replays every dead-letter entry for `queue`. Per-event failures are isolated (one bad row does not abort the rest), surfaced via `raise warning`, and counted in `failed`; `first_error` carries the first failure's `dl_id` and `sqlerrm` for diagnostics. This function returns a `record` of `(replayed bigint, failed bigint, first_error text)` — a breaking change from the bare `integer` it returned in the previous release. Callers that read it as a single integer must be updated.
+Replays every dead-letter entry for `queue` (applying the same consumer-scoped `ev_owner` rule as `dlq_replay`). Per-event failures are isolated (one bad row does not abort the rest), surfaced via `raise warning`, and counted in `failed`; `first_error` carries the first failure's `dl_id` and `sqlerrm` for diagnostics. This function returns a `record` of `(replayed bigint, failed bigint, first_error text)` — a breaking change from the bare `integer` it returned in the previous release. Callers that read it as a single integer must be updated.
 
 Read the result with the columns by name:
 
@@ -687,7 +687,7 @@ Read the result with the columns by name:
 select replayed, failed, first_error from pgque.dlq_replay_all('orders');
 ```
 
-Grant: `pgque_writer` (replay is a produce action — it calls `insert_event` for each replayed entry). Source: [`devel/sql/pgque-additions/dlq.sql`](https://github.com/NikolayS/pgque/blob/main/devel/sql/pgque-additions/dlq.sql).
+Grant: `pgque_writer` (replay is a produce action). Source: [`devel/sql/pgque-additions/dlq.sql`](https://github.com/NikolayS/pgque/blob/main/devel/sql/pgque-additions/dlq.sql).
 
 #### `pgque.dlq_purge(queue text, older_than interval default '30 days') → integer`
 

@@ -342,10 +342,16 @@ class PgqueClient:
 
     def ack_page(self, page_token: str, worker: str,
                  failures: Optional[list[dict[str, Any]]] = None) -> tuple[str, bool]:
+        normalized: list[dict[str, Any]] = []
+        for item in (failures or []):
+            if isinstance(item, dict) and isinstance(item.get("msg_id"), int) and not isinstance(item.get("msg_id"), bool):
+                normalized.append({**item, "msg_id": str(item["msg_id"])})
+            else:
+                normalized.append(item)
         try:
             row = self.conn.execute(
                 "select status, batch_finished from pgque.ack_page(%s::uuid, %s, %s::jsonb)",
-                (page_token, worker, json.dumps(failures or [])),
+                (page_token, worker, json.dumps(normalized)),
             ).fetchone()
         except psycopg.Error as e:
             raise _wrap_sql_error(e) from e
