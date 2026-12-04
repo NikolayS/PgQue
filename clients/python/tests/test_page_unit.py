@@ -38,6 +38,18 @@ def test_receive_page_uses_typed_expansion_and_preserves_int8():
     assert page.messages[0].msg_id == 2**63 - 2
 
 
+def test_ack_page_coerces_int_msg_id_without_mutating_input():
+    import json
+
+    conn = Conn([[("acked", True)]])
+    original = [{"msg_id": 2**63 - 1, "retry_after_seconds": 5, "reason": "retry"}]
+    status, finished = PgqueClient(conn).ack_page("token", "w1", failures=original)
+    assert (status, finished) == ("acked", True)
+    sent = json.loads(conn.calls[0][1][2])
+    assert sent == [{"msg_id": "9223372036854775807", "retry_after_seconds": 5, "reason": "retry"}]
+    assert isinstance(original[0]["msg_id"], int)
+
+
 def test_receive_page_decodes_metadata_only_row():
     row = ("idle", None, None, None, None, None, None,
            None, None, None, None, None, None, None, None, None, None, None)

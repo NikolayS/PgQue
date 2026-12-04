@@ -851,7 +851,7 @@ begin
                ev_extra1, ev_extra2, ev_extra3, ev_extra4
           from pgque.retry_queue, pgque.queue
          where ev_retry_after <= current_timestamp
-           and queue_id = ev_queue
+           and queue_id = ev_queue and not queue_disable_insert
          order by ev_retry_after
          limit 10
     loop
@@ -4214,6 +4214,41 @@ begin
 end;
 $$;
 
+/*
+ * pgque.retry_events_loop() -- drain due retry events across up to 100 passes
+ * (1,000 events) within an 18-second wall-clock budget, committing after every
+ * pass so completed passes are never rolled back on a later failure, re-queued
+ * events become visible to ticker() immediately, and xmin is never pinned.
+ * SECURITY INVOKER (cannot pin search_path on a COMMIT-bearing procedure);
+ * references are fully schema-qualified and execute is granted only to
+ * pgque_admin (roles.sql).
+ */
+create or replace procedure pgque.retry_events_loop()
+language plpgsql
+as $$
+declare
+    v_deadline timestamptz := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => 18);
+    v_moved integer;
+    i integer;
+begin
+    for i in 1 .. 100 loop
+        if pg_catalog.clock_timestamp() >= v_deadline then
+            exit;
+        end if;
+
+        /* Bound lock waits inside each 10-event pass so a blocked pass fails
+           fast instead of stalling scheduled runs indefinitely. */
+        perform pg_catalog.set_config('lock_timeout', '5s', true);
+        select pgque.maint_retry_events() into v_moved;
+        commit;
+
+        if coalesce(v_moved, 0) = 0 then
+            exit;
+        end if;
+    end loop;
+end;
+$$;
+
 -- pgque.set_tick_period_ms(ms)
 --
 -- Configure how often pgque.ticker_loop() invokes pgque.ticker(). Default is
@@ -4283,13 +4318,13 @@ begin
     ) into v_ticker_id;
 
     -- Retry events: every 30 seconds (move nack'd events from the retry
-    -- queue back into the main event stream for the next tick).
-    -- pgque.maint() / maint_operations() does NOT include retry handling,
-    -- so this has to be scheduled separately — matches pgqd cadence.
+    -- queue back into the main event stream for the next tick). Bare CALL
+    -- mirrors ticker_loop(): retry_events_loop() commits each 10-event pass
+    -- inside an 18s wall-clock budget.
     select cron.schedule_in_database(
         'pgque_retry_events',
         '30 seconds',
-        $sql$set statement_timeout = '25s'; select pgque.maint_retry_events()$sql$,
+        $sql$CALL pgque.retry_events_loop()$sql$,
         v_dbname
     ) into v_retry_id;
 
@@ -4348,14 +4383,28 @@ begin
     into v_has_pgcron;
 
     if v_has_pgcron and (v_scheduler is null or v_scheduler = 'pg_cron') then
-        -- Unschedule ticker if it exists
+        -- Unschedule ticker if it exists; ignore only genuinely absent stale IDs.
         if v_ticker_id is not null then
-            perform cron.unschedule(v_ticker_id);
+            begin
+                perform cron.unschedule(v_ticker_id);
+            exception when others then
+                if exists (select 1 from cron.job where jobid = v_ticker_id) then
+                    raise;
+                end if;
+                raise notice 'pgque.stop: ticker job % not found (stale config cleared: %)', v_ticker_id, sqlerrm;
+            end;
         end if;
 
-        -- Unschedule maint if it exists
+        -- Unschedule maint if it exists; ignore only genuinely absent stale IDs.
         if v_maint_id is not null then
-            perform cron.unschedule(v_maint_id);
+            begin
+                perform cron.unschedule(v_maint_id);
+            exception when others then
+                if exists (select 1 from cron.job where jobid = v_maint_id) then
+                    raise;
+                end if;
+                raise notice 'pgque.stop: maint job % not found (stale config cleared: %)', v_maint_id, sqlerrm;
+            end;
         end if;
 
         -- Unschedule retry_events by name (job ID not stored in config).
@@ -4468,12 +4517,20 @@ begin
         select timetable.add_job(
             job_name => 'pgque_retry_events',
             job_schedule => '@every 30 seconds'::timetable.cron,
-            job_command => 'select pgque.maint_retry_events()',
+            job_command => 'CALL pgque.retry_events_loop()',
             job_kind => 'SQL'::timetable.command_kind,
             job_max_instances => 1,
             job_ignore_errors => false
         )
     $sql$ into v_retry_id;
+
+    /* retry_events_loop() issues COMMIT between passes, which requires
+       autonomous execution outside pg_timetable's chain transaction block. */
+    execute $sql$
+        update timetable.task
+        set autonomous = true
+        where chain_id = $1
+    $sql$ using v_retry_id;
 
     execute $sql$
         select timetable.add_job(
@@ -4877,6 +4934,8 @@ revoke execute on function pgque.get_batch_cursor(bigint, text, int4, text)  fro
 -- cover procedures, so admin-only grants are spelled out explicitly.
 revoke execute on procedure pgque.ticker_loop() from public;
 grant execute on procedure pgque.ticker_loop() to pgque_admin;
+revoke execute on procedure pgque.retry_events_loop() from public;
+grant execute on procedure pgque.retry_events_loop() to pgque_admin;
 
 -- pgque-additions/dlq.sql
 -- pgque dead letter queue (DLQ) -- table + helper functions
@@ -5001,12 +5060,16 @@ $$ language plpgsql security definer set search_path = pgque, pg_catalog, pg_tem
 
 -- pgque.dlq_replay() -- replay a single dead letter event back into the queue
 /* The initial `for update of dl` serializes concurrent replays of one dl_id:
-   the second caller blocks, then re-selects, finds no row, and raises. */
+   the second caller blocks, then re-selects, finds no row, and raises.
+   When the dead-lettered (queue, consumer) still has an active subscription,
+   replay scopes ev_owner to that subscription's sub_id so sibling fan-out
+   consumers do not receive duplicate events; otherwise it falls back to
+   queue-wide broadcast (ev_owner = null). */
 create or replace function pgque.dlq_replay(i_dead_letter_id bigint)
 returns bigint as $$
 declare
     v_dl record;
-    v_queue_name text;
+    v_sub_id integer;
     v_new_eid bigint;
 begin
     select dl.*, q.queue_name into v_dl
@@ -5019,9 +5082,21 @@ begin
         raise exception 'dead letter entry not found: %', i_dead_letter_id;
     end if;
 
-    -- Re-insert into the queue
-    v_new_eid := pgque.insert_event(v_dl.queue_name, v_dl.ev_type, v_dl.ev_data,
-        v_dl.ev_extra1, v_dl.ev_extra2, v_dl.ev_extra3, v_dl.ev_extra4);
+    select s.sub_id into v_sub_id
+    from pgque.subscription s
+    where s.sub_queue = v_dl.dl_queue_id
+      and s.sub_consumer = v_dl.dl_consumer_id;
+
+    if v_sub_id is not null then
+        v_new_eid := pgque.insert_event_raw(
+            v_dl.queue_name, null, now(), v_sub_id, null,
+            v_dl.ev_type, v_dl.ev_data,
+            v_dl.ev_extra1, v_dl.ev_extra2, v_dl.ev_extra3, v_dl.ev_extra4);
+    else
+        v_new_eid := pgque.insert_event(
+            v_dl.queue_name, v_dl.ev_type, v_dl.ev_data,
+            v_dl.ev_extra1, v_dl.ev_extra2, v_dl.ev_extra3, v_dl.ev_extra4);
+    end if;
 
     -- Remove from DLQ
     delete from pgque.dead_letter where dl_id = i_dead_letter_id;
@@ -5035,7 +5110,9 @@ $$ language plpgsql security definer set search_path = pgque, pg_catalog, pg_tem
    one bad event does not abort the rest, and surfaced via raise warning (so
    callers can detect partial success via failed > 0). `for update of dl skip
    locked` skips rows a concurrent replay already holds rather than blocking
-   only to replay them twice. */
+   only to replay them twice. Replayed rows are scoped to their dead-lettered
+   subscription's sub_id when still subscribed (avoiding sibling fan-out
+   duplicates). */
 
 -- Drop first: the return type changed, and create or replace cannot alter it.
 drop function if exists pgque.dlq_replay_all(text);
@@ -5044,13 +5121,15 @@ create or replace function pgque.dlq_replay_all(i_queue_name text,
 returns record as $$
 declare
     v_dl record;
+    v_sub_id integer;
 begin
     replayed := 0;
     failed := 0;
     first_error := null;
 
     for v_dl in
-        select dl.dl_id, dl.ev_type, dl.ev_data,
+        select dl.dl_id, dl.dl_queue_id, dl.dl_consumer_id,
+               dl.ev_type, dl.ev_data,
                dl.ev_extra1, dl.ev_extra2, dl.ev_extra3, dl.ev_extra4,
                q.queue_name
         from pgque.dead_letter dl
@@ -5059,8 +5138,21 @@ begin
         for update of dl skip locked
     loop
         begin
-            perform pgque.insert_event(v_dl.queue_name, v_dl.ev_type, v_dl.ev_data,
-                v_dl.ev_extra1, v_dl.ev_extra2, v_dl.ev_extra3, v_dl.ev_extra4);
+            select s.sub_id into v_sub_id
+            from pgque.subscription s
+            where s.sub_queue = v_dl.dl_queue_id
+              and s.sub_consumer = v_dl.dl_consumer_id;
+
+            if v_sub_id is not null then
+                perform pgque.insert_event_raw(
+                    v_dl.queue_name, null, now(), v_sub_id, null,
+                    v_dl.ev_type, v_dl.ev_data,
+                    v_dl.ev_extra1, v_dl.ev_extra2, v_dl.ev_extra3, v_dl.ev_extra4);
+            else
+                perform pgque.insert_event(
+                    v_dl.queue_name, v_dl.ev_type, v_dl.ev_data,
+                    v_dl.ev_extra1, v_dl.ev_extra2, v_dl.ev_extra3, v_dl.ev_extra4);
+            end if;
             delete from pgque.dead_letter where dl_id = v_dl.dl_id;
             replayed := replayed + 1;
         exception when others then

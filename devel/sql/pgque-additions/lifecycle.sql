@@ -72,6 +72,41 @@ begin
 end;
 $$;
 
+/*
+ * pgque.retry_events_loop() -- drain due retry events across up to 100 passes
+ * (1,000 events) within an 18-second wall-clock budget, committing after every
+ * pass so completed passes are never rolled back on a later failure, re-queued
+ * events become visible to ticker() immediately, and xmin is never pinned.
+ * SECURITY INVOKER (cannot pin search_path on a COMMIT-bearing procedure);
+ * references are fully schema-qualified and execute is granted only to
+ * pgque_admin (roles.sql).
+ */
+create or replace procedure pgque.retry_events_loop()
+language plpgsql
+as $$
+declare
+    v_deadline timestamptz := pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => 18);
+    v_moved integer;
+    i integer;
+begin
+    for i in 1 .. 100 loop
+        if pg_catalog.clock_timestamp() >= v_deadline then
+            exit;
+        end if;
+
+        /* Bound lock waits inside each 10-event pass so a blocked pass fails
+           fast instead of stalling scheduled runs indefinitely. */
+        perform pg_catalog.set_config('lock_timeout', '5s', true);
+        select pgque.maint_retry_events() into v_moved;
+        commit;
+
+        if coalesce(v_moved, 0) = 0 then
+            exit;
+        end if;
+    end loop;
+end;
+$$;
+
 -- pgque.set_tick_period_ms(ms)
 --
 -- Configure how often pgque.ticker_loop() invokes pgque.ticker(). Default is
@@ -141,13 +176,13 @@ begin
     ) into v_ticker_id;
 
     -- Retry events: every 30 seconds (move nack'd events from the retry
-    -- queue back into the main event stream for the next tick).
-    -- pgque.maint() / maint_operations() does NOT include retry handling,
-    -- so this has to be scheduled separately — matches pgqd cadence.
+    -- queue back into the main event stream for the next tick). Bare CALL
+    -- mirrors ticker_loop(): retry_events_loop() commits each 10-event pass
+    -- inside an 18s wall-clock budget.
     select cron.schedule_in_database(
         'pgque_retry_events',
         '30 seconds',
-        $sql$set statement_timeout = '25s'; select pgque.maint_retry_events()$sql$,
+        $sql$CALL pgque.retry_events_loop()$sql$,
         v_dbname
     ) into v_retry_id;
 
@@ -206,14 +241,28 @@ begin
     into v_has_pgcron;
 
     if v_has_pgcron and (v_scheduler is null or v_scheduler = 'pg_cron') then
-        -- Unschedule ticker if it exists
+        -- Unschedule ticker if it exists; ignore only genuinely absent stale IDs.
         if v_ticker_id is not null then
-            perform cron.unschedule(v_ticker_id);
+            begin
+                perform cron.unschedule(v_ticker_id);
+            exception when others then
+                if exists (select 1 from cron.job where jobid = v_ticker_id) then
+                    raise;
+                end if;
+                raise notice 'pgque.stop: ticker job % not found (stale config cleared: %)', v_ticker_id, sqlerrm;
+            end;
         end if;
 
-        -- Unschedule maint if it exists
+        -- Unschedule maint if it exists; ignore only genuinely absent stale IDs.
         if v_maint_id is not null then
-            perform cron.unschedule(v_maint_id);
+            begin
+                perform cron.unschedule(v_maint_id);
+            exception when others then
+                if exists (select 1 from cron.job where jobid = v_maint_id) then
+                    raise;
+                end if;
+                raise notice 'pgque.stop: maint job % not found (stale config cleared: %)', v_maint_id, sqlerrm;
+            end;
         end if;
 
         -- Unschedule retry_events by name (job ID not stored in config).
@@ -326,12 +375,20 @@ begin
         select timetable.add_job(
             job_name => 'pgque_retry_events',
             job_schedule => '@every 30 seconds'::timetable.cron,
-            job_command => 'select pgque.maint_retry_events()',
+            job_command => 'CALL pgque.retry_events_loop()',
             job_kind => 'SQL'::timetable.command_kind,
             job_max_instances => 1,
             job_ignore_errors => false
         )
     $sql$ into v_retry_id;
+
+    /* retry_events_loop() issues COMMIT between passes, which requires
+       autonomous execution outside pg_timetable's chain transaction block. */
+    execute $sql$
+        update timetable.task
+        set autonomous = true
+        where chain_id = $1
+    $sql$ using v_retry_id;
 
     execute $sql$
         select timetable.add_job(

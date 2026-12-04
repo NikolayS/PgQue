@@ -139,4 +139,31 @@ class TestPageUnit < Minitest::Test
     assert_equal [{"msg_id"=>"9223372036854775807",
                    "retry_after_seconds"=>0}], JSON.parse(conn.calls[0][1][2])
   end
+
+  def test_ack_page_coerces_integer_msg_id_and_native_boolean
+    result = PageFakeResult.new([{"status"=>"acked", "batch_finished"=>true}])
+    conn = PageFakeConnection.new([result])
+    ack = Pgque::Client.new(conn).ack_page(
+      "token", "worker",
+      failures: [{msg_id: 9_223_372_036_854_775_807, retry_after_seconds: 0}],
+    )
+    assert_equal({status:"acked", batch_finished:true}, ack)
+    assert_equal [{"msg_id"=>"9223372036854775807",
+                   "retry_after_seconds"=>0}], JSON.parse(conn.calls[0][1][2])
+  end
+
+  def test_page_and_renew_handle_native_type_map_types
+    ts = Time.utc(2026, 11, 22, 12, 0, 0)
+    typed_row = row.merge("is_last" => true, "lease_until" => ts)
+    renew_res = PageFakeResult.new([{"renew_page" => ts}])
+    conn = PageFakeConnection.new([PageFakeResult.new([typed_row]), renew_res])
+    client = Pgque::Client.new(conn)
+
+    page = client.receive_page("q", "c", "w")
+    assert_equal true, page.is_last
+    assert_equal ts, page.lease_until
+
+    renewed = client.renew_page("token", "w")
+    assert_equal ts, renewed
+  end
 end

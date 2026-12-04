@@ -198,5 +198,6 @@
 \i tests/test_paged_review.sql
 \i tests/test_paged_scale_and_subxid.sql
 \i tests/test_idem_scale_and_gc.sql
+\i tests/test_arch_cross_feature.sql
 
 \echo '=== ALL TESTS PASSED ==='

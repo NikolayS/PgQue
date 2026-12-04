@@ -226,6 +226,22 @@ begin
   assert v_ticker_command = 'CALL pgque.ticker_loop()',
     'pg_timetable pgque_ticker should CALL ticker_loop, got: ' || coalesce(v_ticker_command, 'NULL');
 
+  declare
+    v_retry_command text;
+    v_retry_autonomous boolean;
+  begin
+    execute $sql$
+      select t.command, t.autonomous
+      from timetable.chain c
+      join timetable.task t using (chain_id)
+      where c.chain_name = 'pgque_retry_events'
+    $sql$ into v_retry_command, v_retry_autonomous;
+    assert v_retry_command = 'CALL pgque.retry_events_loop()',
+      'pg_timetable pgque_retry_events should CALL retry_events_loop, got: ' || coalesce(v_retry_command, 'NULL');
+    assert v_retry_autonomous,
+      'pg_timetable pgque_retry_events task must have autonomous = true for per-pass COMMIT';
+  end;
+
   select status into v_status from pgque.status() where component = 'scheduler';
   assert v_status = 'pg_timetable', 'status() scheduler row should show pg_timetable, got ' || coalesce(v_status, 'NULL');
   assert exists (select 1 from pgque.status() where component = 'ticker'),

@@ -28,3 +28,18 @@ func TestPageLeaseIntervalPreservesDuration(t *testing.T) {
 		t.Fatalf("unexpected interval: %#v", got)
 	}
 }
+
+func TestPageLeaseIntervalSubMicrosecondRoundsUp(t *testing.T) {
+	got := durationInterval(500 * time.Nanosecond)
+	if !got.Valid || got.Microseconds != 1 {
+		t.Fatalf("sub-microsecond positive duration must round up to 1us, got %#v", got)
+	}
+}
+
+func TestEqualTimePtrHandlesDifferentLocations(t *testing.T) {
+	tUTC := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	tEST := tUTC.In(time.FixedZone("EST", -5*3600))
+	if !equalTimePtr(&tUTC, &tEST) {
+		t.Fatalf("equalTimePtr must treat equal instants in different locations as equal")
+	}
+}

@@ -779,6 +779,19 @@ fi
 
 echo "PASS: get_queue_info promoted to SECURITY DEFINER (reader-safe seq_getval)"
 
+# Patch 12: Skip insert-disabled queues in maint_retry_events() so a disabled
+# queue with due retries cannot raise 'Insert into queue disallowed' and starve
+# all healthy queues behind its global LIMIT 10 sweep.
+MAINT_RETRY_FILE="${OUTPUT_DIR}/functions/pgque.maint_retry_events.sql"
+sedi \
+  's/and queue_id = ev_queue/and queue_id = ev_queue and not queue_disable_insert/' \
+  "${MAINT_RETRY_FILE}"
+if ! grep -q 'and not queue_disable_insert' "${MAINT_RETRY_FILE}"; then
+  echo "ERROR: failed to patch queue_disable_insert filter into maint_retry_events" >&2
+  exit 1
+fi
+echo "PASS: maint_retry_events skips insert-disabled queues"
+
 # -- Assembly: build devel/sql/pgque.sql ------------------------------------
 
 echo ""

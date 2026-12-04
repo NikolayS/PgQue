@@ -157,3 +157,5 @@ revoke execute on function pgque.get_batch_cursor(bigint, text, int4, text)  fro
 -- cover procedures, so admin-only grants are spelled out explicitly.
 revoke execute on procedure pgque.ticker_loop() from public;
 grant execute on procedure pgque.ticker_loop() to pgque_admin;
+revoke execute on procedure pgque.retry_events_loop() from public;
+grant execute on procedure pgque.retry_events_loop() to pgque_admin;
